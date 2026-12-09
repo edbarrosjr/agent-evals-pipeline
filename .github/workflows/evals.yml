@@ -1,17 +1,17 @@
 name: Evals
 
-# Roda o dataset contra o Claude e bloqueia se o pass rate cair abaixo do mínimo.
+# Roda o dataset contra o agente real e bloqueia o PR se a qualidade cair.
 # Requer o secret ANTHROPIC_API_KEY. Sem ele, o job é pulado.
 
 on:
   workflow_dispatch:
     inputs:
-      dataset:
-        description: "Caminho do dataset"
-        default: "evals/datasets/exemplo.jsonl"
-      threshold:
-        description: "Pass rate mínimo (0 a 1)"
-        default: "0.8"
+      repeticoes:
+        description: "Tentativas por caso"
+        default: "3"
+      minimo:
+        description: "Taxa mínima de aprovação (0 a 1)"
+        default: "0.9"
   pull_request:
     paths:
       - "src/**"
@@ -20,11 +20,20 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: evals-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   evals:
+    # PRs de forks não recebem secrets.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      REPETICOES: ${{ inputs.repeticoes || '3' }}
+      MINIMO: ${{ inputs.minimo || '0.9' }}
     steps:
       - name: Verificar secret
         id: guard
@@ -39,18 +48,23 @@ jobs:
         if: steps.guard.outputs.skip != 'true'
         with:
           python-version: "3.12"
+          cache: pip
       - if: steps.guard.outputs.skip != 'true'
         run: pip install -e .
       - name: Rodar evals
         if: steps.guard.outputs.skip != 'true'
         run: |
-          agent-evals run \
-            --dataset "${{ inputs.dataset || 'evals/datasets/exemplo.jsonl' }}" \
-            --agent claude \
-            --threshold "${{ inputs.threshold || '0.8' }}" \
-            --output results/report.json
+          agent-evals rodar \
+            --dataset evals/datasets/atendimento.jsonl \
+            --agente claude --juiz \
+            --repeticoes "$REPETICOES" \
+            --minimo "$MINIMO" \
+            --saida results
+      - name: Comparar com a referência
+        if: steps.guard.outputs.skip != 'true' && hashFiles('evals/referencia.json') != ''
+        run: agent-evals comparar evals/referencia.json results/relatorio.json --queda-maxima 0.05
       - uses: actions/upload-artifact@v4
         if: always() && steps.guard.outputs.skip != 'true'
         with:
-          name: eval-report
+          name: relatorio-de-evals
           path: results/
