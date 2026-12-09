@@ -1,0 +1,56 @@
+name: Evals
+
+# Roda o dataset contra o Claude e bloqueia se o pass rate cair abaixo do mínimo.
+# Requer o secret ANTHROPIC_API_KEY. Sem ele, o job é pulado.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dataset:
+        description: "Caminho do dataset"
+        default: "evals/datasets/exemplo.jsonl"
+      threshold:
+        description: "Pass rate mínimo (0 a 1)"
+        default: "0.8"
+  pull_request:
+    paths:
+      - "src/**"
+      - "evals/**"
+
+permissions:
+  contents: read
+
+jobs:
+  evals:
+    runs-on: ubuntu-latest
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    steps:
+      - name: Verificar secret
+        id: guard
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "ANTHROPIC_API_KEY não configurada; evals pulados." >> "$GITHUB_STEP_SUMMARY"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/checkout@v4
+        if: steps.guard.outputs.skip != 'true'
+      - uses: actions/setup-python@v5
+        if: steps.guard.outputs.skip != 'true'
+        with:
+          python-version: "3.12"
+      - if: steps.guard.outputs.skip != 'true'
+        run: pip install -e .
+      - name: Rodar evals
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          agent-evals run \
+            --dataset "${{ inputs.dataset || 'evals/datasets/exemplo.jsonl' }}" \
+            --agent claude \
+            --threshold "${{ inputs.threshold || '0.8' }}" \
+            --output results/report.json
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.guard.outputs.skip != 'true'
+        with:
+          name: eval-report
+          path: results/

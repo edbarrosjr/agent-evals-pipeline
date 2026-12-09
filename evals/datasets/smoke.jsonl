@@ -1,0 +1,1 @@
+{"id": "eco", "input": "olá mundo", "expected": "olá mundo", "grader": "exact_match", "tags": ["smoke"]}

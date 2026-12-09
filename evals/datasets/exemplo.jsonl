@@ -1,0 +1,3 @@
+{"id": "capital-brasil", "input": "Qual é a capital do Brasil?", "expected": "Brasília", "grader": "contains", "tags": ["conhecimento"]}
+{"id": "soma-simples", "input": "Quanto é 17 + 25? Responda só o número.", "expected": "\\b42\\b", "grader": "regex", "tags": ["raciocinio"]}
+{"id": "formato-json", "input": "Devolva apenas o JSON {\"ok\": true}", "expected": "\\{\\s*\"ok\"\\s*:\\s*true\\s*\\}", "grader": "regex", "tags": ["formato"]}
