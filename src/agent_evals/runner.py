@@ -1,82 +1,90 @@
-"""Executa um dataset contra um agente e consolida o resultado."""
+"""Executa (caso x repetição) contra um agente, em paralelo, e coleta resultados e erros."""
 
 from __future__ import annotations
 
 import time
-from dataclasses import asdict, dataclass
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
+from typing import Any
 
-from .agents import Agent
-from .dataset import EvalCase
-from .graders import GRADERS
+from .agentes import Agente
+from .dataset import Caso
+from .exemplo.loja import Loja
+from .graders import Juiz, avaliar
+from .precos import custo_usd
 
-
-@dataclass
-class CaseResult:
-    id: str
-    passed: bool
-    score: float
-    reason: str
-    output: str
-    latency_s: float
-    tags: list[str]
+# Status em que o modelo não concluiu a tarefa. Contam como falha do modelo.
+STATUS_INCOMPLETOS = {"truncado", "max_passos", "recusa"}
 
 
-@dataclass
-class RunReport:
-    agent: str
-    total: int
-    passed: int
-    results: list[CaseResult]
-
-    @property
-    def pass_rate(self) -> float:
-        return self.passed / self.total if self.total else 0.0
-
-    def to_dict(self) -> dict:
-        return {
-            "agent": self.agent,
-            "total": self.total,
-            "passed": self.passed,
-            "pass_rate": round(self.pass_rate, 4),
-            "results": [asdict(r) for r in self.results],
-        }
-
-    def to_markdown(self) -> str:
-        lines = [
-            f"## Evals: {self.agent}",
-            "",
-            f"**{self.passed}/{self.total} casos passaram ({self.pass_rate:.0%})**",
-            "",
-            "| Caso | Resultado | Motivo |",
-            "| --- | --- | --- |",
-        ]
-        for r in self.results:
-            lines.append(f"| `{r.id}` | {'✅' if r.passed else '❌'} | {r.reason} |")
-        return "\n".join(lines) + "\n"
+def _erro(base: dict[str, Any], etapa: str, exc: Exception) -> dict[str, Any]:
+    detalhe = {
+        "etapa": etapa,
+        "tipo": type(exc).__name__,
+        "mensagem": str(exc),
+        "trace": traceback.format_exc(),
+    }
+    return {**base, "erro": detalhe}
 
 
-def run(agent: Agent, cases: list[EvalCase]) -> RunReport:
-    results: list[CaseResult] = []
-    for case in cases:
-        grader = GRADERS[case.grader]
-        start = time.perf_counter()
-        output = agent.respond(case.input)
-        latency = time.perf_counter() - start
-        grade = grader(output, case.expected)
-        results.append(
-            CaseResult(
-                id=case.id,
-                passed=grade.passed,
-                score=grade.score,
-                reason=grade.reason,
-                output=output,
-                latency_s=round(latency, 3),
-                tags=case.tags,
+def _executar_um(agente: Agente, juiz: Juiz | None, caso: Caso, rep: int) -> dict[str, Any]:
+    """Uma tentativa. Devolve uma linha de resultado ou uma linha de erro de infraestrutura."""
+    base = {"caso": caso.id, "rep": rep, "tags": caso.tags}
+    inicio = time.perf_counter()
+    try:
+        # Ambiente novo por tentativa: nenhum estado vaza de um caso para outro.
+        execucao = agente.executar(caso.entrada, Loja(), caso)
+    except Exception as exc:  # falha de API, timeout, bug no agente
+        return _erro(base, "agente", exc)
+
+    verificacoes = []
+    try:
+        for v in caso.verificacoes:
+            nota = avaliar(caso.entrada, execucao, v, juiz)
+            verificacoes.append(
+                {
+                    "tipo": v["tipo"],
+                    "passou": nota.passou,
+                    "pulada": nota.pulada,
+                    "motivo": nota.motivo,
+                    "definicao": v,
+                }  # fmt: skip
             )
-        )
-    return RunReport(
-        agent=agent.name,
-        total=len(results),
-        passed=sum(r.passed for r in results),
-        results=results,
-    )
+    except Exception as exc:  # falha do grader não é nota zero para o modelo
+        return _erro(base, "grader", exc)
+
+    avaliadas = [v for v in verificacoes if not v["pulada"]]
+    incompleto = execucao.status in STATUS_INCOMPLETOS
+    uso = asdict(execucao.uso)
+    return {
+        **base,
+        "passou": bool(avaliadas) and all(v["passou"] for v in avaliadas) and not incompleto,
+        "status": execucao.status,
+        "verificacoes": verificacoes,
+        "resposta": execucao.resposta,
+        "chamadas": [asdict(c) for c in execucao.chamadas],
+        "estado_final": execucao.estado_final,
+        "modelo": execucao.modelo,
+        "uso": uso,
+        "custo_usd": custo_usd(execucao.modelo, uso),
+        "latencia_modelo_s": round(execucao.latencia_modelo_s, 3),
+        "duracao_total_s": round(time.perf_counter() - inicio, 3),
+        "transcricao": execucao.transcricao,
+    }
+
+
+def executar(
+    agente: Agente,
+    casos: list[Caso],
+    juiz: Juiz | None = None,
+    repeticoes: int = 1,
+    paralelismo: int = 4,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Devolve (resultados, erros). Erros de infraestrutura ficam fora dos resultados."""
+    tarefas = [(caso, rep) for caso in casos for rep in range(repeticoes)]
+    with ThreadPoolExecutor(max_workers=max(1, paralelismo)) as pool:
+        linhas = list(pool.map(lambda t: _executar_um(agente, juiz, *t), tarefas))
+    resultados = [linha for linha in linhas if "erro" not in linha]
+    erros = [linha for linha in linhas if "erro" in linha]
+    return resultados, erros
